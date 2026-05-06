@@ -42,11 +42,11 @@ func (s *Store) ListMessages(ctx context.Context, params ListMessagesParams) ([]
 
 	if !params.After.IsZero() {
 		whereClauses = append(whereClauses, "messages.timestamp > ?")
-		args = append(args, params.After)
+		args = append(args, params.After.UTC())
 	}
 	if !params.Before.IsZero() {
 		whereClauses = append(whereClauses, "messages.timestamp < ?")
-		args = append(args, params.Before)
+		args = append(args, params.Before.UTC())
 	}
 	if params.SenderPhone != "" {
 		whereClauses = append(whereClauses, "messages.sender = ?")
@@ -375,7 +375,7 @@ func (s *Store) queryContextWindow(ctx context.Context, chatJID string, anchor t
 		ORDER BY messages.timestamp %s
 		LIMIT ?`, op, order)
 
-	rows, err := s.db.QueryContext(ctx, q, chatJID, anchor, limit)
+	rows, err := s.db.QueryContext(ctx, q, chatJID, anchor.UTC(), limit)
 	if err != nil {
 		return nil, fmt.Errorf("context window: %w", err)
 	}
