@@ -90,6 +90,10 @@ func Open(dir string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
+	if err := migrateLegacyTimezones(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate legacy timezones: %w", err)
+	}
 	// Tighten messages.db after schema has been applied (the file exists
 	// by then). IsNotExist-tolerate in case a future sqlite driver version
 	// defers file creation.
@@ -134,7 +138,7 @@ func (s *Store) Close() error {
 func (s *Store) StoreChat(jid, name string, lastMessageTime time.Time) error {
 	_, err := s.db.Exec(
 		"INSERT OR REPLACE INTO chats (jid, name, last_message_time) VALUES (?, ?, ?)",
-		jid, name, lastMessageTime,
+		jid, name, lastMessageTime.UTC(),
 	)
 	return err
 }
@@ -150,7 +154,7 @@ func (s *Store) StoreMessage(ctx context.Context, m Message, mediaKey, fileSHA25
 		`INSERT OR REPLACE INTO messages
 		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		m.ID, m.ChatJID, m.Sender, m.Content, m.Timestamp, m.IsFromMe,
+		m.ID, m.ChatJID, m.Sender, m.Content, m.Timestamp.UTC(), m.IsFromMe,
 		m.MediaType, m.Filename, m.URL, mediaKey, fileSHA256, fileEncSHA256, fileLength,
 	)
 	return err
@@ -291,6 +295,76 @@ func migrateSchema(db *sql.DB) error {
 	if !hasPollOptions {
 		if _, err := db.Exec("ALTER TABLE messages ADD COLUMN poll_options_json TEXT"); err != nil {
 			return fmt.Errorf("add column poll_options_json: %w", err)
+		}
+	}
+	return nil
+}
+
+// migrateLegacyTimezones rewrites any timestamp rows that pre-date the UTC
+// normalization fix. Older versions of mcp-whatsapp ran whatsmeow's Local-
+// zoned time.Time values straight into mattn's binder, so rows on a server
+// in PDT ended up as `2026-05-05 14:33:37-07:00` while RFC3339 query args
+// like `2026-05-05T21:33:37Z` are bound as `2026-05-05 21:33:37+00:00`. The
+// SQLite TEXT column compares lexicographically, so the offset mismatch
+// silently dropped messages from `messages.timestamp > ?` filters.
+//
+// We rewrite each non-`+00:00` row by reading it as time.Time (the driver
+// preserves the instant) and re-binding it as UTC. The rewrite is
+// idempotent: rows already in `+00:00` form are skipped via a LIKE filter.
+func migrateLegacyTimezones(db *sql.DB) error {
+	rewrite := func(table, tsCol string) error {
+		q := fmt.Sprintf(
+			"SELECT rowid, %[1]s FROM %[2]s WHERE %[1]s NOT LIKE '%%+00:00'",
+			tsCol, table,
+		)
+		rows, err := db.Query(q)
+		if err != nil {
+			return fmt.Errorf("scan %s.%s: %w", table, tsCol, err)
+		}
+		type pending struct {
+			rowid int64
+			ts    time.Time
+		}
+		var todo []pending
+		for rows.Next() {
+			var p pending
+			if err := rows.Scan(&p.rowid, &p.ts); err != nil {
+				rows.Close()
+				return fmt.Errorf("scan %s row: %w", table, err)
+			}
+			todo = append(todo, p)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("iterate %s: %w", table, err)
+		}
+		upd := fmt.Sprintf("UPDATE %s SET %s = ? WHERE rowid = ?", table, tsCol)
+		for _, p := range todo {
+			if _, err := db.Exec(upd, p.ts.UTC(), p.rowid); err != nil {
+				return fmt.Errorf("update %s rowid %d: %w", table, p.rowid, err)
+			}
+		}
+		return nil
+	}
+
+	if err := rewrite("messages", "timestamp"); err != nil {
+		return err
+	}
+	if err := rewrite("chats", "last_message_time"); err != nil {
+		return err
+	}
+	// poll_votes was added later; skip if the table is missing on legacy
+	// installs. The schema CREATE IF NOT EXISTS would have just produced it
+	// here, so this is paranoia, but cheap.
+	var pollExists int
+	if err := db.QueryRow(
+		"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='poll_votes'",
+	).Scan(&pollExists); err != nil {
+		return fmt.Errorf("check poll_votes existence: %w", err)
+	}
+	if pollExists > 0 {
+		if err := rewrite("poll_votes", "timestamp"); err != nil {
+			return err
 		}
 	}
 	return nil

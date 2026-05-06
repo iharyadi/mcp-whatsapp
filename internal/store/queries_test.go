@@ -64,6 +64,56 @@ func TestListMessages_AfterFilter(t *testing.T) {
 	}
 }
 
+// TestListMessages_AfterFilter_NonUTCStoredMessage covers the cross-timezone
+// regression: whatsmeow events expose Local-zoned time.Time values, and the
+// MCP After argument is RFC3339 UTC. The mattn/go-sqlite3 driver writes both
+// with their original offset suffix, so SQLite ends up doing a lexicographic
+// string compare across two different offsets. A message at 14:33-07:00
+// (=21:33Z) ends up "less than" the cutoff 21:33+00:00 because '1' < '2', and
+// the filter silently drops it.
+func TestListMessages_AfterFilter_NonUTCStoredMessage(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	pdt := time.FixedZone("PDT", -7*3600)
+	stored := time.Date(2026, 5, 5, 14, 33, 37, 0, pdt) // 21:33:37Z
+	cutoff := time.Date(2026, 5, 5, 21, 33, 0, 0, time.UTC)
+	if !stored.After(cutoff) {
+		t.Fatalf("test setup wrong: stored %v not strictly after cutoff %v", stored, cutoff)
+	}
+
+	m := Message{
+		ID:        "tz1",
+		ChatJID:   "447700000001@s.whatsapp.net",
+		Sender:    "447700000001@s.whatsapp.net",
+		Content:   "after a tz-shifted store",
+		Timestamp: stored,
+	}
+	if err := s.StoreMessage(ctx, m, nil, nil, nil, 0); err != nil {
+		t.Fatalf("StoreMessage: %v", err)
+	}
+
+	msgs, err := s.ListMessages(ctx, ListMessagesParams{
+		ChatJID: "447700000001@s.whatsapp.net",
+		After:   cutoff,
+		Limit:   50,
+	})
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+
+	var found bool
+	for _, msg := range msgs {
+		if msg.ID == "tz1" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected message tz1 in results, got %d messages without it", len(msgs))
+	}
+}
+
 func TestListMessages_QueryCaseInsensitive(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
@@ -394,5 +444,124 @@ func TestGetNewestMessage(t *testing.T) {
 	}
 	if isFromMe {
 		t.Fatalf("expected is_from_me=false, got true")
+	}
+}
+
+// TestMigrateLegacyTimezones_RewritesNonUTCRows covers existing messages.db
+// files that were written by previous versions of the server in non-UTC
+// timezones. The legacy rows carry e.g. `-07:00` offsets, which do not
+// lexicographically compare against new `+00:00`-suffixed inserts or against
+// UTC RFC3339 query arguments. The migration must normalize them.
+func TestMigrateLegacyTimezones_RewritesNonUTCRows(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	// Bypass StoreMessage so we insert the literal pre-fix string a previous
+	// server version would have written.
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO messages
+		   (id, chat_jid, sender, content, timestamp, is_from_me)
+		 VALUES
+		   (?, ?, ?, ?, ?, ?)`,
+		"legacy1", "447700000001@s.whatsapp.net",
+		"447700000001@s.whatsapp.net", "from PDT box",
+		"2026-05-05 14:33:37-07:00", false,
+	)
+	if err != nil {
+		t.Fatalf("seed legacy row: %v", err)
+	}
+	_, err = s.db.ExecContext(ctx,
+		"UPDATE chats SET last_message_time = ? WHERE jid = ?",
+		"2026-05-05 14:33:37-07:00", "447700000001@s.whatsapp.net",
+	)
+	if err != nil {
+		t.Fatalf("seed legacy chat row: %v", err)
+	}
+
+	if err := migrateLegacyTimezones(s.db); err != nil {
+		t.Fatalf("migrateLegacyTimezones: %v", err)
+	}
+
+	var got string
+	if err := s.db.QueryRow(
+		"SELECT CAST(timestamp AS TEXT) FROM messages WHERE id = 'legacy1'",
+	).Scan(&got); err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if !strings.HasSuffix(got, "+00:00") {
+		t.Fatalf("expected migrated row to end with +00:00, got %q", got)
+	}
+	if !strings.HasPrefix(got, "2026-05-05 21:33:37") {
+		t.Fatalf("expected migrated row to start with the UTC instant 21:33:37, got %q", got)
+	}
+
+	var chatGot string
+	if err := s.db.QueryRow(
+		"SELECT CAST(last_message_time AS TEXT) FROM chats WHERE jid = ?",
+		"447700000001@s.whatsapp.net",
+	).Scan(&chatGot); err != nil {
+		t.Fatalf("read back chat: %v", err)
+	}
+	if !strings.HasSuffix(chatGot, "+00:00") {
+		t.Fatalf("expected migrated chat row to end with +00:00, got %q", chatGot)
+	}
+
+	cutoff := time.Date(2026, 5, 5, 21, 33, 0, 0, time.UTC)
+	msgs, err := s.ListMessages(ctx, ListMessagesParams{
+		ChatJID: "447700000001@s.whatsapp.net",
+		After:   cutoff,
+		Limit:   50,
+	})
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	var found bool
+	for _, m := range msgs {
+		if m.ID == "legacy1" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected migrated row legacy1 to be returned, got %d rows without it", len(msgs))
+	}
+}
+
+// TestMigrateLegacyTimezones_Idempotent ensures running the migration twice
+// doesn't double-format already-UTC rows or otherwise corrupt them.
+func TestMigrateLegacyTimezones_Idempotent(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	m := Message{
+		ID: "ok1", ChatJID: "447700000001@s.whatsapp.net",
+		Sender: "x", Content: "post-fix row",
+		Timestamp: time.Date(2026, 5, 5, 21, 33, 37, 0, time.UTC),
+	}
+	if err := s.StoreMessage(ctx, m, nil, nil, nil, 0); err != nil {
+		t.Fatalf("StoreMessage: %v", err)
+	}
+
+	var before string
+	if err := s.db.QueryRow(
+		"SELECT CAST(timestamp AS TEXT) FROM messages WHERE id = 'ok1'",
+	).Scan(&before); err != nil {
+		t.Fatalf("pre-migration scan: %v", err)
+	}
+
+	for i := 0; i < 2; i++ {
+		if err := migrateLegacyTimezones(s.db); err != nil {
+			t.Fatalf("migrateLegacyTimezones run %d: %v", i, err)
+		}
+	}
+
+	var after string
+	if err := s.db.QueryRow(
+		"SELECT CAST(timestamp AS TEXT) FROM messages WHERE id = 'ok1'",
+	).Scan(&after); err != nil {
+		t.Fatalf("post-migration scan: %v", err)
+	}
+	if before != after {
+		t.Fatalf("idempotent migration changed already-UTC row: before=%q after=%q", before, after)
 	}
 }
