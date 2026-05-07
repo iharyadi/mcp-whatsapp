@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -394,6 +395,31 @@ func extractTextContent(msg *waProto.Message) string {
 	}
 	if ext := msg.GetExtendedTextMessage(); ext != nil {
 		return ext.GetText()
+	}
+	if loc := msg.GetLocationMessage(); loc != nil {
+		var b strings.Builder
+		b.WriteString("[location] ")
+		b.WriteString(fmt.Sprintf("%.6f, %.6f", loc.GetDegreesLatitude(), loc.GetDegreesLongitude()))
+		if name := loc.GetName(); name != "" {
+			b.WriteString(" — ")
+			b.WriteString(name)
+		}
+		if addr := loc.GetAddress(); addr != "" {
+			b.WriteString(" (")
+			b.WriteString(addr)
+			b.WriteString(")")
+		}
+		return b.String()
+	}
+	if live := msg.GetLiveLocationMessage(); live != nil {
+		var b strings.Builder
+		b.WriteString("[live location] ")
+		b.WriteString(fmt.Sprintf("%.6f, %.6f", live.GetDegreesLatitude(), live.GetDegreesLongitude()))
+		if cap := live.GetCaption(); cap != "" {
+			b.WriteString(" — ")
+			b.WriteString(cap)
+		}
+		return b.String()
 	}
 	return ""
 }
