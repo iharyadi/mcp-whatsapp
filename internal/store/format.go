@@ -11,7 +11,7 @@ func (s *Store) FormatMessage(ctx context.Context, m Message, showChatInfo bool)
 	var b strings.Builder
 
 	b.WriteString("[")
-	b.WriteString(m.Timestamp.Format("2006-01-02 15:04:05"))
+	b.WriteString(m.Timestamp.Format("2006-01-02 15:04:05.999999999"))
 	b.WriteString("] ")
 
 	if showChatInfo && m.ChatName != "" {
